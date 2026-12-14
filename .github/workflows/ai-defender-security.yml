@@ -1,0 +1,59 @@
+name: AI-Defender core security scan
+
+on:
+  pull_request:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ai-defender-core-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  scan:
+    name: AI-Defender core checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out project as data
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          path: project
+          persist-credentials: false
+
+      - name: Check out reviewed scanner
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: recenzer/AI-Defender
+          ref: 0d549e67ebff4e2b79a1bbcefc9f12e940b833fc # Reviewed 1.0.2 source
+          path: scanner
+          persist-credentials: false
+
+      - name: Scan source with built-in rules only
+        shell: bash
+        working-directory: scanner
+        env:
+          AIDEFENDER_NO_UPDATE_CHECK: "1"
+        run: |
+          status=0
+          # Core-only CI: Windows-only optional analyzers and CVE databases
+          # are not present. The installed local skill runs extended checks
+          # and reports their coverage gaps separately.
+          # Keep file paths, diagnostics, and raw reports out of CI logs.
+          python3 -I -B -c '
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, str(Path.cwd()))
+          from aidefender.cli import main
+          raise SystemExit(10 + main())
+          ' scan "$GITHUB_WORKSPACE/project" --strict --fail-on high >/dev/null 2>&1 || status=$?
+          case "$status" in
+            10) printf '%s\n' 'Core-only scan: no findings at high or critical severity under the current rules.'; exit 0 ;;
+            11) printf '%s\n' '::error::Core-only scan found high or critical findings. Run AI-Defender locally to review them.'; exit 1 ;;
+            12) printf '%s\n' '::error::Core-only scan is incomplete. Run AI-Defender locally to inspect coverage gaps.' ;;
+            *) printf '%s\n' '::error::AI-Defender did not complete successfully.' ;;
+          esac
+          exit 2
