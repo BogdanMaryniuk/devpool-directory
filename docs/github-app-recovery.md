@@ -17,11 +17,13 @@
 
 `Administration`, `Actions`, `Workflows`, `Pull requests: write`, Members та інші organization/account permissions для цих операцій не потрібні. Зміни YAML публікує власник або підключений редактор репозиторію; App не редагує workflows. Issues write не вважається доказом можливості hard delete: це окрема перевірка `viewerCanDelete` під фактичним Cleanup token.
 
-Для App, що працює тільки в Actions, не потрібні webhook events, OAuth callback або user authorization. Вимкніть `Active` у Webhook та обмежте доступність App власним обліковим записом. Installation token автоматично відкликається post-step. У pinned v1 action не задавайте `skip-token-revoke`, включно з рядком `false`.
+Для App, що працює тільки в Actions, не потрібні webhook events, OAuth callback або user authorization. Вимкніть `Active` у Webhook та обмежте доступність App власним обліковим записом. Recovery workflows використовують `actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349` (v2) та залишають автоматичне відкликання ввімкненим; `skip-token-revoke` не задається. У post-step перевіряйте повідомлення `Token revoked`: мережевий збій revoke action може позначити лише warning.
+
+Початковий pin `d72941d797fd3113feb6b93fd0dec494b13a2547` замінений до першої видачі робочого App token. Його виконуваний parser шукає `INPUT_PERMISSION_`, тоді як GitHub runner передає inputs `permission-*` із префіксом `INPUT_PERMISSION-`. Через це явне звуження прав губиться. Виконуваний parser нового v2 pin перевірено на Issues-only, Contents-only та Matrix профілях; він передає явні permissions разом із repository scope в API створення токена.
 
 ## 1. App та репозиторій
 
-1. У [GitHub Apps](https://github.com/settings/apps) відкрийте відповідний наявний App або створіть окремий приватний App. Перевірте власника та фактичний slug. `bm-devpool-directory` — можлива назва нового App, якщо вона вільна; це не підтверджена реєстрація.
+1. Для цього fork уже створений приватний [bm-devpool-directory](https://github.com/settings/apps/bm-devpool-directory), власник `BogdanMaryniuk`, App ID `6299298`; [installation `194873233`](https://github.com/settings/installations/194873233) обмежена одним цільовим репозиторієм. Під час відновлення використовуйте саме цей App та перевіряйте фактичний slug.
 2. Задайте тільки дозволи з таблиці. Якщо дозволи існуючого App змінені, прийміть оновлення installation permissions.
 3. Встановіть App для `BogdanMaryniuk` через **Only select repositories → devpool-directory**.
 4. У [Repository Settings](https://github.com/BogdanMaryniuk/devpool-directory/settings) увімкніть **Features → Issues**. На момент початкової перевірки API повертав `has_issues=false`.
@@ -108,5 +110,6 @@ GitHub connector надає інструменти публікації коду
 
 - [Вибір дозволів GitHub App](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/choosing-permissions-for-a-github-app).
 - [Installation access tokens](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app).
-- [Pinned token action](https://github.com/actions/create-github-app-token/tree/d72941d797fd3113feb6b93fd0dec494b13a2547).
+- [Pinned v2 token action](https://github.com/actions/create-github-app-token/tree/fee1f7d63c2ff003460e3d139729b119787bc349).
+- [Виконуваний v2 parser permissions](https://github.com/actions/create-github-app-token/blob/fee1f7d63c2ff003460e3d139729b119787bc349/dist/main.cjs#L47711-L47726).
 - [GraphQL Issue capabilities](https://docs.github.com/en/graphql/reference/objects#issue).

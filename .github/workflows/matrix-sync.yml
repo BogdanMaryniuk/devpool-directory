@@ -261,7 +261,7 @@ jobs:
       - name: Create the scoped writer token after dependency installation
         if: needs.plan.outputs.dry_run == 'false'
         id: app_token
-        uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # v1
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
         with:
           app-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
@@ -269,7 +269,7 @@ jobs:
           repositories: devpool-directory
           permission-issues: write
           permission-contents: write
-          # Do not set skip-token-revoke: v1 treats even the string "false" as true.
+          # Leave automatic post-job token revocation enabled.
       - name: Verify the actual App, target scope and Issues feature before writing
         if: needs.plan.outputs.dry_run == 'false'
         shell: bash

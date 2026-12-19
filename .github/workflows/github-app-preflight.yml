@@ -73,7 +73,7 @@ jobs:
 
       - name: Request exactly the Matrix aggregate permission profile
         id: matrix_token
-        uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # verified v1
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # verified v2
         with:
           app-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
@@ -81,7 +81,7 @@ jobs:
           repositories: devpool-directory
           permission-issues: write
           permission-contents: write
-          # Omit skip-token-revoke: this v1 treats a nonempty "false" as true.
+          # Leave automatic post-job token revocation enabled.
 
       - name: Check identity, repository scope, Issues and storage through reads
         id: matrix_checks
@@ -177,7 +177,7 @@ jobs:
     steps:
       - name: Request the narrower Cleanup permission profile
         id: cleanup_token
-        uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # verified v1
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # verified v2
         with:
           app-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
