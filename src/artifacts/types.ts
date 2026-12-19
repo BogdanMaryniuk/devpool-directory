@@ -12,6 +12,7 @@ export type PartnerIssue = PartnerIssueKey & {
   labels: string[];
   assignees: string[];
   state: "open" | "closed";
+  state_reason?: string | null;
   created_at: string;
   updated_at: string;
 };

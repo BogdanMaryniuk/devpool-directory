@@ -1,0 +1,124 @@
+name: Directory State Migration
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Preview inherited directory mappings without changing the data branch"
+        type: boolean
+        required: true
+        default: true
+      approved_plan_sha256:
+        description: "Exact SHA256 of the reviewed migration preview; required for apply"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: devpool-directory-writer-BogdanMaryniuk
+  cancel-in-progress: false
+
+env:
+  DIRECTORY_OWNER: BogdanMaryniuk
+  DIRECTORY_REPO: devpool-directory
+  WRITE_TARGET_REPO: BogdanMaryniuk/devpool-directory
+  DATA_BRANCH: __STORAGE__
+  APP_SLUG: ${{ vars.APP_SLUG }}
+  DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
+
+jobs:
+  migrate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Validate the target and explicit migration approval
+        shell: bash
+        env:
+          RUN_REPOSITORY: ${{ github.repository }}
+          RUN_REF: ${{ github.ref }}
+          APPROVED_PLAN_SHA256: ${{ inputs.approved_plan_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$RUN_REPOSITORY" == "$WRITE_TARGET_REPO" ]] || { echo '::error::Migration is restricted to BogdanMaryniuk/devpool-directory.'; exit 1; }
+          [[ "$DRY_RUN" == true || "$DRY_RUN" == false ]] || { echo '::error::Invalid dry_run input.'; exit 1; }
+          if [[ "$DRY_RUN" == false ]]; then
+            [[ "$RUN_REF" == refs/heads/development ]] || { echo '::error::Apply is restricted to the reviewed development branch.'; exit 1; }
+            [[ "$APPROVED_PLAN_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo '::error::Provide the SHA256 from the reviewed directory migration preview.'; exit 1; }
+            [[ "$APP_SLUG" =~ ^[a-z0-9][a-z0-9-]*$ ]] || { echo '::error::APP_SLUG must identify the actual App before migration writes.'; exit 1; }
+          fi
+      - name: Validate App credentials for an approved apply
+        if: ${{ !inputs.dry_run }}
+        shell: bash
+        env:
+          APP_ID: ${{ secrets.APP_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          [[ "$APP_ID" =~ ^[0-9]+$ ]] || { echo '::error::APP_ID must be a numeric repository Actions secret.'; exit 1; }
+          [[ -n "$APP_PRIVATE_KEY" ]] || { echo '::error::APP_PRIVATE_KEY repository Actions secret is missing.'; exit 1; }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: "1.5.0"
+      - name: Install the locked dependencies without lifecycle scripts
+        run: bun install --frozen-lockfile --ignore-scripts
+      - name: Create a contents-only App token after dependency installation
+        if: ${{ !inputs.dry_run }}
+        id: app_token
+        uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # v1
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: BogdanMaryniuk
+          repositories: devpool-directory
+          permission-contents: write
+          # The migration does not call issue APIs. Keep token revocation enabled by omitting its skip input.
+      - name: Verify the actual App and exact token scope
+        if: ${{ !inputs.dry_run }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token }}
+          ACTUAL_APP_SLUG: ${{ steps.app_token.outputs.app-slug }}
+        run: |
+          set -euo pipefail
+          [[ "$ACTUAL_APP_SLUG" == "$APP_SLUG" ]] || { echo '::error::Migration token identity differs from APP_SLUG.'; exit 1; }
+          scope_json=$(gh api --method GET /installation/repositories)
+          jq -e --arg target "$WRITE_TARGET_REPO" '.total_count == 1 and (.repositories | length) == 1 and .repositories[0].full_name == $target' <<< "$scope_json" >/dev/null
+      - name: Preview or apply the exact reviewed storage migration
+        id: migration
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ steps.app_token.outputs.token || github.token }}
+          READ_TOKEN: ${{ steps.app_token.outputs.token || github.token }}
+          APPROVED_PLAN_SHA256: ${{ inputs.approved_plan_sha256 }}
+        run: |
+          set -euo pipefail
+          if [[ "$DRY_RUN" == true ]]; then
+            bun src/cli/migrate-directory-state.ts
+          else
+            bun src/cli/migrate-directory-state.ts --approve-plan "$APPROVED_PLAN_SHA256"
+          fi
+      - name: Summarize migration mode
+        shell: bash
+        env:
+          PLAN_SHA256: ${{ steps.migration.outputs.plan_sha256 }}
+        run: |
+          set -euo pipefail
+          if [[ "$DRY_RUN" == true ]]; then
+            echo '## Directory migration preview — no repository changes' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo '## Reviewed directory state migration completed' >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "- Reviewed migration plan SHA256: $PLAN_SHA256" >> "$GITHUB_STEP_SUMMARY"
+          echo '- Review directory-migration-plan.json and the plan digest before any apply.' >> "$GITHUB_STEP_SUMMARY"
+          echo '- This migration changes storage mappings only; it does not create, update, close or delete issues.' >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always() && hashFiles('directory-migration-plan.json') != ''
+        with:
+          name: directory-migration-plan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: directory-migration-plan.json
+          if-no-files-found: error

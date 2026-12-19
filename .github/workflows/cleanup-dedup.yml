@@ -1,53 +1,151 @@
 name: Cleanup Deduplicates (App)
 
 on:
-  # Auto-run on development pushes to clean any duplicates introduced during active dev
+  # A push produces a reviewable plan only. It never authorizes deletion.
   push:
-    branches:
-      - development
-  workflow_dispatch: {}
+    branches: [development]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Preview records the complete plan. Apply requires the SHA256 of a reviewed plan."
+        type: choice
+        options: [preview, apply]
+        default: preview
+      approved_plan_sha256:
+        description: "SHA256 printed by the reviewed preview; required only for apply"
+        type: string
+        default: ""
 
 permissions:
-  issues: write
   contents: read
+  issues: read
+
+concurrency:
+  group: devpool-directory-writer-BogdanMaryniuk
+  cancel-in-progress: false
+
+env:
+  DIRECTORY_OWNER: BogdanMaryniuk
+  DIRECTORY_REPO: devpool-directory
+  WRITE_TARGET_REPO: BogdanMaryniuk/devpool-directory
+  APP_SLUG: ${{ vars.APP_SLUG }}
+  CLOSE_FALLBACK: "false"
+  FINAL_DEDUP: "false"
+  TWEET_ON_CREATE: "false"
+  DELETE_TWEET_ON_COMPLETE: "false"
 
 jobs:
   cleanup:
-    concurrency:
-      group: cleanup-dedup-${{ github.ref }}
-      cancel-in-progress: true
     runs-on: ubuntu-latest
-    env:
-      GH_TOKEN: ${{ secrets.GH_TOKEN }}
+    timeout-minutes: 20
     steps:
-      - name: Validate GitHub App configuration
+      - name: Validate the target and reviewed-plan authorization
+        id: mode
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_REPOSITORY: ${{ github.repository }}
+          RUN_REF: ${{ github.ref }}
+          REQUESTED_MODE: ${{ inputs.mode || 'preview' }}
+          APPROVED_PLAN_SHA256: ${{ inputs.approved_plan_sha256 }}
+          ALLOW_LIVE_SYNC: ${{ vars.ALLOW_LIVE_SYNC }}
+        run: |
+          set -euo pipefail
+          [[ "$RUN_REPOSITORY" == "$WRITE_TARGET_REPO" ]] || { echo '::error::Cleanup is restricted to BogdanMaryniuk/devpool-directory.'; exit 1; }
+          [[ "$APP_SLUG" =~ ^[a-z0-9][a-z0-9-]*$ ]] || { echo '::error::Set APP_SLUG to identify the permitted mirror author before planning cleanup.'; exit 1; }
+          dry_run=true
+          if [[ "$EVENT_NAME" == workflow_dispatch && "$REQUESTED_MODE" == apply ]]; then
+            [[ "$ALLOW_LIVE_SYNC" == true ]] || { echo '::error::Live operations remain blocked by ALLOW_LIVE_SYNC.'; exit 1; }
+            [[ "$RUN_REF" == refs/heads/development ]] || { echo '::error::Apply is restricted to the reviewed development branch.'; exit 1; }
+            [[ "$APPROVED_PLAN_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo '::error::Provide the exact SHA256 from the reviewed cleanup-plan.json preview.'; exit 1; }
+            dry_run=false
+          elif [[ "$REQUESTED_MODE" != preview ]]; then
+            echo '::error::Push-triggered cleanup cannot apply a plan.'
+            exit 1
+          fi
+          echo "dry_run=$dry_run" >> "$GITHUB_OUTPUT"
+
+      - name: Validate live App credentials without printing them
+        if: steps.mode.outputs.dry_run == 'false'
+        shell: bash
         env:
           APP_ID: ${{ secrets.APP_ID }}
           APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
-        shell: bash
         run: |
-          if [[ -z "$APP_ID" || -z "$APP_PRIVATE_KEY" ]]; then
-            echo "::error::Configure APP_ID and APP_PRIVATE_KEY repository secrets before running this automation."
-            exit 1
-          fi
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with: { node-version: 20 }
-      - name: Create GitHub App token (repo)
+          set -euo pipefail
+          [[ "$APP_ID" =~ ^[0-9]+$ ]] || { echo '::error::APP_ID must be a numeric repository Actions secret.'; exit 1; }
+          [[ -n "$APP_PRIVATE_KEY" ]] || { echo '::error::APP_PRIVATE_KEY repository Actions secret is missing.'; exit 1; }
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: "1.5.0"
+      - name: Install the locked dependencies without lifecycle scripts
+        run: bun install --frozen-lockfile --ignore-scripts
+      - name: Create the scoped cleanup token after dependency installation
+        if: steps.mode.outputs.dry_run == 'false'
         id: app_token
-        uses: actions/create-github-app-token@v1
+        uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # v1
         with:
           app-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
-          owner: ${{ github.repository_owner }}
-          repositories: ${{ github.event.repository.name }}
-      - name: Install deps
-        run: |
-          npm ci || npm i --no-audit --no-fund
-      - name: Run dedupe & normalization
-        run: npx tsx src/cli/cleanup.ts
+          owner: BogdanMaryniuk
+          repositories: devpool-directory
+          permission-issues: write
+          # Omit skip-token-revoke so this v1 revokes the token in its post step.
+      - name: Verify the cleanup App identity, scope and target
+        if: steps.mode.outputs.dry_run == 'false'
+        shell: bash
         env:
-          GITHUB_TOKEN: ${{ steps.app_token.outputs.token }}
-          GH_TOKEN: ${{ secrets.GH_TOKEN }}
-          DIRECTORY_OWNER: ${{ github.repository_owner }}
-          DIRECTORY_REPO: ${{ github.event.repository.name }}
+          GH_TOKEN: ${{ steps.app_token.outputs.token }}
+          ACTUAL_APP_SLUG: ${{ steps.app_token.outputs.app-slug }}
+        run: |
+          set -euo pipefail
+          [[ "$ACTUAL_APP_SLUG" == "$APP_SLUG" ]] || { echo '::error::Cleanup token identity differs from APP_SLUG.'; exit 1; }
+          scope_json=$(gh api --method GET /installation/repositories)
+          jq -e --arg target "$WRITE_TARGET_REPO" '.total_count == 1 and (.repositories | length) == 1 and .repositories[0].full_name == $target' <<< "$scope_json" >/dev/null
+          repo_json=$(gh api --method GET "repos/$WRITE_TARGET_REPO")
+          jq -e --arg target "$WRITE_TARGET_REPO" '.full_name == $target and .has_issues == true' <<< "$repo_json" >/dev/null || { echo '::error::The target repository must have Issues enabled.'; exit 1; }
+
+      - name: Preview or apply only the exact reviewed duplicate plan
+        id: cleanup
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ steps.app_token.outputs.token || github.token }}
+          READ_TOKEN: ${{ steps.app_token.outputs.token || github.token }}
+          DRY_RUN: ${{ steps.mode.outputs.dry_run }}
+          APPROVED_PLAN_SHA256: ${{ inputs.approved_plan_sha256 }}
+        run: |
+          set -euo pipefail
+          if [[ "$DRY_RUN" == true ]]; then
+            bun src/cli/cleanup.ts
+          else
+            # The CLI re-reads all candidates and rejects any changed plan before its first mutation.
+            bun src/cli/cleanup.ts --approve-plan "$APPROVED_PLAN_SHA256"
+          fi
+      - name: Record the reviewed-plan digest and execution mode
+        shell: bash
+        env:
+          EXECUTION_DRY_RUN: ${{ steps.mode.outputs.dry_run }}
+          PLAN_SHA256: ${{ steps.cleanup.outputs.plan_sha256 }}
+          PLANNED_DELETIONS: ${{ steps.cleanup.outputs.planned_deletions }}
+          UNRESOLVED_GROUPS: ${{ steps.cleanup.outputs.unresolved }}
+        run: |
+          set -euo pipefail
+          if [[ "$EXECUTION_DRY_RUN" == true ]]; then
+            echo '## Cleanup preview — no issues were changed or deleted' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo '## Reviewed duplicate cleanup completed' >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "- Reviewed plan SHA256: $PLAN_SHA256" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Planned duplicate deletions: $PLANNED_DELETIONS; unresolved groups: $UNRESOLVED_GROUPS" >> "$GITHUB_STEP_SUMMARY"
+          echo 'Review cleanup-plan.json and use the plan_sha256 reported by the CLI for a separate manual apply.' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Close fallback, automatic push deletions and owner-PAT fallback are disabled.' >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always() && hashFiles('cleanup-plan.json') != ''
+        with:
+          name: cleanup-plan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: cleanup-plan.json
+          if-no-files-found: error

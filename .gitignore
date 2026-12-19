@@ -22,3 +22,10 @@ dir-open.tsv
 duplicate-groups.json
 partner-status.*
 www-to-fix.tsv
+cleanup-plan.json
+directory-migration-plan.json
+out/
+out-agg/
+shards/
+plan.json
+plan-summary.json

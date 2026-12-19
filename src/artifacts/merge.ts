@@ -41,6 +41,9 @@ export function computeStatistics(issues: PartnerIssue[], mirror: MirrorState): 
       tasks.total++;
       rewards.total += amount;
     } else {
+      // Cancelled tasks still propagate their closed state to the directory,
+      // but they are not completed work or earned rewards.
+      if (issue.state_reason === "not_planned") continue;
       rewards.completed += amount;
       tasks.completed++;
       tasks.total++;

@@ -1,78 +1,74 @@
-name: Cleanup Unauthorized Mirrors
+name: Cleanup Unauthorized Mirrors (Preview)
 
 on:
-  workflow_dispatch:
-    inputs:
-      owner:
-        description: Target owner
-        default: devpool-directory
-      repo:
-        description: Target repo
-        default: devpool-directory
-      dry_run:
-        description: Preview only (no deletions)
-        type: choice
-        options: ["false", "true"]
-        default: "false"
+  workflow_dispatch: {}
 
 permissions:
-  issues: write
-  contents: read
+  issues: read
+
+concurrency:
+  group: devpool-unauthorized-preview-BogdanMaryniuk
+  cancel-in-progress: false
+
+env:
+  WRITE_TARGET_REPO: BogdanMaryniuk/devpool-directory
+  APP_SLUG: ${{ vars.APP_SLUG }}
 
 jobs:
   sweep:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - name: Create GitHub App token
-        id: app_token
-        uses: actions/create-github-app-token@v1
-        with:
-          app-id: ${{ secrets.APP_ID }}
-          private-key: ${{ secrets.APP_PRIVATE_KEY }}
-          owner: ${{ inputs.owner }}
-          repositories: ${{ inputs.repo }}
-
-      - name: Delete all non-App authored mirrors
+      - name: Validate the exact repository and configured App author
+        shell: bash
         env:
-          OWNER: ${{ inputs.owner }}
-          REPO: ${{ inputs.repo }}
-          GH_TOKEN: ${{ steps.app_token.outputs.token }}
-          DRY_RUN: ${{ inputs.dry_run }}
-          ALLOWED_1: devpool-directory-superintendent
-          ALLOWED_2: devpool-directory-superintendent[bot]
+          RUN_REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
-          : > del.tsv
-          CURSOR=""
-          while : ; do
-            if [ -z "$CURSOR" ]; then
-              RESP=$(gh api graphql -f query='query($owner:String!,$name:String!){ repository(owner:$owner,name:$name){ issues(first:100, states:[OPEN,CLOSED]){ nodes{ id number url body author{ login } } pageInfo{ hasNextPage endCursor } } } }' -f owner="$OWNER" -f name="$REPO")
-            else
-              RESP=$(gh api graphql -f query='query($owner:String!,$name:String!,$cursor:String!){ repository(owner:$owner,name:$name){ issues(first:100, after:$cursor, states:[OPEN,CLOSED]){ nodes{ id number url body author{ login } } pageInfo{ hasNextPage endCursor } } } }' -f owner="$OWNER" -f name="$REPO" -f cursor="$CURSOR")
-            fi
-            echo "$RESP" | jq -r --arg A1 "$ALLOWED_1" --arg A2 "$ALLOWED_2" '
-              .data.repository.issues.nodes[] | select((.author.login != $A1) and (.author.login != $A2))
-              | select((.body // "") | test("^https://(www\\.)?github\\.com/[^/]+/[^/]+/issues/[0-9]+$"))
-              | [.number, .id, .author.login, .body] | @tsv' >> del.tsv
-            HAS_NEXT=$(echo "$RESP" | jq -r '.data.repository.issues.pageInfo.hasNextPage')
-            CURSOR=$(echo "$RESP" | jq -r '.data.repository.issues.pageInfo.endCursor')
-            [ "$HAS_NEXT" = "true" ] || break
-            sleep 0.05
-          done
+          [[ "$RUN_REPOSITORY" == "$WRITE_TARGET_REPO" ]] || { echo '::error::This preview is restricted to BogdanMaryniuk/devpool-directory.'; exit 1; }
+          [[ "$APP_SLUG" =~ ^[a-z0-9][a-z0-9-]*$ ]] || { echo '::error::Set APP_SLUG to the actual App slug before auditing mirror authors.'; exit 1; }
 
-          TOTAL=$(wc -l < del.tsv | tr -d ' ')
-          echo "Total unauthorized mirrors: $TOTAL"
-          if [ "$DRY_RUN" = "true" ]; then
-            echo "Dry run; not deleting."
-            exit 0
-          fi
-          N=0
-          while IFS=$'\t' read -r NUM ID AUTHOR BODY; do
-            [ -z "$ID" ] && continue
-            gh api graphql -f query='mutation($id:ID!){ deleteIssue(input:{issueId:$id}){ clientMutationId } }' -F id="$ID" >/dev/null 2>&1
-            echo "Deleted #$NUM by $AUTHOR"
-            N=$((N+1))
-            # gentle pacing to avoid secondary limits
-            sleep 0.06
-          done < del.tsv
-          echo "Done. Deleted/closed $N entries."
+      - name: Read every issue and record unauthorized mirror candidates
+        id: preview
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Pagination must finish successfully before a complete plan is produced.
+          gh api --method GET --paginate --slurp "repos/$WRITE_TARGET_REPO/issues?state=all&per_page=100" > issues-pages.json
+          jq -e 'type == "array" and all(.[]; type == "array")' issues-pages.json >/dev/null
+          jq --arg target "$WRITE_TARGET_REPO" --arg expected "${APP_SLUG}[bot]" '{
+            version: 1,
+            target: $target,
+            mode: "review-only",
+            expected_author: $expected,
+            candidates: ([.[][]
+              | select(.pull_request == null)
+              | select(.user.type != "Bot" or .user.login != $expected)
+              | select((.body // "") | test("^https://(www\\.)?github\\.com/[^/]+/[^/]+/issues/[0-9]+$"))
+              | {number, node_id, url: .html_url, body, author: .user.login, author_type: .user.type, state}
+            ] | sort_by(.number)),
+            action: "No issue is modified or deleted. Each candidate requires separate review."
+          }' issues-pages.json > unauthorized-mirrors-plan.json
+          count=$(jq -er '.candidates | length' unauthorized-mirrors-plan.json)
+          echo "candidates_count=$count" >> "$GITHUB_OUTPUT"
+          {
+            echo '## Unauthorized mirror preview — no issues were changed'
+            echo "- Candidates requiring review: $count"
+            echo '- Target: BogdanMaryniuk/devpool-directory.'
+            echo '- Review unauthorized-mirrors-plan.json. This workflow has no bulk-delete mode.'
+            echo '- Ordinary issues whose bodies are not exact partner issue URLs are excluded from this mirror sweep.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always() && hashFiles('unauthorized-mirrors-plan.json') != ''
+        with:
+          name: unauthorized-mirrors-plan-${{ github.run_id }}
+          path: unauthorized-mirrors-plan.json
+          if-no-files-found: error
+      - name: Report unexpected authors as a failed validation
+        if: steps.preview.outputs.candidates_count != '0'
+        run: |
+          echo '::error::Unauthorized mirror candidates require review. No issue was deleted or closed.'
+          exit 1

@@ -35,59 +35,6 @@ function getRepoContext(): { owner: string; repo: string } | null {
   return { owner, repo };
 }
 
-function getWorkflowFileFromEnv(): string | null {
-  const ref = process.env.GITHUB_WORKFLOW_REF; // <owner>/<repo>/.github/workflows/<file>@ref
-  if (!ref) return null;
-  const pathPart = ref.split("@")[0] ?? "";
-  const marker = "/.github/workflows/";
-  const idx = pathPart.indexOf(marker);
-  if (idx === -1) return pathPart.split("/").pop() || null;
-  return pathPart.slice(idx + marker.length) || null;
-}
-
-async function getLatestSuccessfulRun(octokit: any, owner: string, repo: string) {
-  const branch = process.env.GITHUB_REF_NAME;
-  const workflowFile = getWorkflowFileFromEnv();
-
-  async function pickRun(runs: any[] | undefined | null) {
-    const run = Array.isArray(runs) && runs.length ? runs[0] : null;
-    if (!run) return null;
-    const lastRunISO = run.run_started_at || run.created_at || run.updated_at;
-    if (!lastRunISO) return null;
-    return { lastRunISO, runId: run.id, sha: run.head_sha };
-  }
-
-  if (workflowFile) {
-    try {
-      const { data } = await octokit.actions.listWorkflowRuns({
-        owner,
-        repo,
-        workflow_id: workflowFile,
-        status: "success",
-        per_page: 1,
-        ...(branch ? { branch } : {})
-      });
-      const found = await pickRun(data?.workflow_runs);
-      if (found) return found;
-    } catch {
-      // fallback to repo-level query below
-    }
-  }
-
-  try {
-    const { data } = await octokit.actions.listWorkflowRunsForRepo({
-      owner,
-      repo,
-      status: "success",
-      per_page: 1,
-      ...(branch ? { branch } : {})
-    });
-    return await pickRun(data?.workflow_runs);
-  } catch {
-    return null;
-  }
-}
-
 function greedyBalanceShards(repos: Repo[], weights: Map<Repo, number>, K: number) {
   const items = repos.map((r) => ({ repo: r, w: weights.get(r) ?? 1 })).sort((a, b) => b.w - a.w);
   const shards: Array<{ shard_id: number; repos: string[]; sum: number }> = Array.from({ length: K }, (_, i) => ({ shard_id: i, repos: [], sum: 0 }));
@@ -103,13 +50,15 @@ function greedyBalanceShards(repos: Repo[], weights: Map<Repo, number>, K: numbe
 // Plan: discover repos, compute simple weights from prior artifacts, balance shards greedily
 async function main() {
   const cfg = loadConfig();
+  const ctx = getRepoContext();
+  if (!ctx) throw new Error("GITHUB_REPOSITORY is required to bind the plan to its target");
   const octokit = getOctokitRead();
   const remaining = await getRateRemaining(octokit);
   const repos = await discoverRepos(octokit, cfg);
+  if (!repos.length) throw new Error("Refusing to produce an empty synchronization plan");
   const K = Math.max(1, Math.min(cfg.max_shards, repos.length || 1));
 
   // Build simple weights from prior artifacts to spread heavy repos across shards
-  const ctx = getRepoContext();
   const weights = new Map<Repo, number>();
   for (const r of repos) weights.set(r, 1); // base weight
   if (ctx) {
@@ -130,7 +79,15 @@ async function main() {
   // Conservative cap. For now, keep simple and reliable: cap by shards and 256
   const maxParallel = Math.min(256, K);
 
-  const plan = { matrix: { include: shards }, maxParallel };
+  const plan = {
+    schemaVersion: 1,
+    target: `${ctx.owner}/${ctx.repo}`,
+    runId: process.env.GITHUB_RUN_ID ?? null,
+    commitSha: process.env.GITHUB_SHA ?? null,
+    storageSha: process.env.STORAGE_SNAPSHOT_SHA ?? null,
+    matrix: { include: shards },
+    maxParallel
+  };
 
   // Build auditable summary and write alongside plan; log a concise line to stderr
   const shardSums = shards.map((s) => ({
@@ -152,9 +109,7 @@ async function main() {
     avgShardWeight: Number(avgSum.toFixed(2)),
     perShard: shardSums
   };
-  try {
-    fs.writeFileSync(path.join(process.cwd(), "plan-summary.json"), JSON.stringify(summary, null, 2));
-  } catch {}
+  fs.writeFileSync(path.join(process.cwd(), "plan-summary.json"), JSON.stringify(summary, null, 2));
   console.error(
     `Plan: repos=${summary.repos} shards=${summary.shards} maxParallel=${summary.maxParallel} ` +
       `weight[min=${summary.minShardWeight}, max=${summary.maxShardWeight}, avg=${summary.avgShardWeight}]`
@@ -162,13 +117,9 @@ async function main() {
 
   process.stdout.write(JSON.stringify(plan, null, 2));
 
-  // Also fetch last-run watermark from the latest successful Actions run
-  if (ctx) {
-    const lastRun = await getLatestSuccessfulRun(octokit, ctx.owner, ctx.repo);
-    if (lastRun) {
-      try { fs.writeFileSync(path.join(process.cwd(), "last-run.json"), JSON.stringify(lastRun)); } catch {}
-    }
-  }
+  // Only committed per-repository sync-metadata is a watermark. A successful
+  // Actions preview must never make a later live run skip source changes.
+
 }
 
 main().catch((err) => {

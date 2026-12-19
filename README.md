@@ -1,5 +1,9 @@
 # DevPool Directory v2 — Storage Artifacts & Integration
 
+## Відновлення GitHub App для цього fork
+
+Актуальні дозволи App, налаштування секретів, перевірка без записів і порядок міграції описані в [GitHub App recovery](docs/github-app-recovery.md). Matrix і Cleanup починають із preview; додавання секретів саме по собі не дозволяє робочі записи або видалення.
+
 This repository mirrors selected GitHub issues into a single “directory” repo and publishes derived JSON artifacts to a dedicated data branch for consumption by UIs and services. This document describes those artifacts, their shapes, and how to integrate with them reliably.
 
 For a practical, UI‑focused integration walkthrough (fetch patterns, caching, and rendering tips), see `docs/ui-integration.md`.
@@ -152,21 +156,23 @@ The system is designed to be stateless at runtime: artifacts in the data branch 
 - Sync Shard
   - Processes its repo list with a per‑shard concurrency pool (`SHARD_CONCURRENCY`, default 4).
   - Incremental fetch: uses per‑repo `lastSyncISO` or a global watermark from the latest successful Actions run (queried via API at plan time), minus a safety fudge (`SYNC_SINCE_FUDGE_MINUTES`, default 5) to avoid boundary misses.
-  - Fetcher: GraphQL (ordered by `UPDATED_AT`, early stop) with automatic REST fallback; both paths exclude PRs and `state_reason: not_planned`.
+  - Fetcher: GraphQL (ordered by `UPDATED_AT`, paginated) with REST fallback. Issue reads exclude PRs; closed `not_planned` transitions are retained so an old open record cannot survive a cancellation.
   - Timeouts: each repo call is bounded by `REPO_TIMEOUT_MS` (default 180s). Shard steps are wrapped in an OS timeout (`SHARD_TIMEOUT_MINUTES`, default 12 in the workflow).
   - Mirrors: create/update only for open+priced issues; close mirrors when partner closes. Recursion guard skips mirrors that are just directory URLs.
-  - Twitter deltas: post on create (priced) and delete on completion; deltas are merged centrally by the aggregator.
+  - Twitter actions are disabled in the recovery workflow; no Twitter credentials are injected.
 - Aggregate
   - Downloads all shard artifacts, merges them with prior data from the data branch (`DATA_BRANCH`, default `__STORAGE__`).
-  - Union semantics: never drops entries for repos whose shard failed; previously published data persists.
+  - Requires every planned shard and completion manifest. Any failed or missing shard blocks aggregation and all writes. Source history outside a bounded plan is retained.
   - Recomputes `partner-open-issues.json` (open+priced), `statistics.json` (open+priced; plus lifetime fields), merges `mirror-state.json`, rebuilds `index.json`, and commits in one shot.
-  - Publishes a human‑readable `summary.json`; the watermark for the next plan/sync comes from the latest successful Actions run instead of a stored file.
+  - Publishes `summary.json` and an auditable mirror migration plan. Only per-repository `sync-metadata.json` committed with a successful aggregate advances the watermark; a successful preview does not.
 
 **Operational Knobs (Env)**
 - Reads & Writes
   - `DIRECTORY_OWNER`, `DIRECTORY_REPO`: target repo for mirrors/artifacts.
   - `DATA_BRANCH`: data branch name (default `__STORAGE__`).
-  - `GH_TOKEN`: Personal Access Token used for read calls (recommended for cross‑org reads).
+  - `READ_TOKEN`: optional separate read credential. Recovery shards use the read-only workflow token; no owner PAT is injected.
+  - `DELETE_TOKEN`: optional explicitly selected deletion credential for reviewed local maintenance. It is never selected after an App denial and is not injected by recovery workflows.
+  - `APP_SLUG`: actual GitHub App slug without `[bot]`, verified against the minted token before writes.
   - `GITHUB_TOKEN`: GitHub App token (from the workflow) used for writes and safe repo‑scoped reads.
   - `WRITE_TARGET_REPO`: safety check to prevent writes to wrong repo (must equal `owner/repo`).
 - Sync behavior
@@ -182,11 +188,11 @@ The system is designed to be stateless at runtime: artifacts in the data branch 
   - `DRY_RUN`: if "true", shards/aggregate avoid writes/tweets and only produce local outputs.
 
 **Data Integrity & Partial Failures**
-- Aggregation uses union/merge semantics against prior artifacts, so missing shards do not delete data from `issues-map.json`, `lifetime-map.json`, `mirror-state.json`, `index.json`, or `twitter-map.json`.
-- `partner-open-issues.json` and `statistics.json` are derived from the persistent maps and merged mirror state; previously known items remain visible even if a shard fails.
-- The matrix workflow sets timeouts and `continue-on-error: true` for shard jobs; the aggregator still runs and merges successfully completed shards with prior artifacts.
+- Aggregation requires the exact planned shard IDs, run/commit/storage context and complete output sets. A failed source read cannot become an empty successful shard.
+- Durable storage is read at a single commit before issue mutations; failed, malformed or truncated reads block the run. Commits reject a changed storage baseline instead of overwriting a newer aggregate.
+- Previously published data remains untouched if a shard fails. A retry must produce a new complete plan.
 
 **Historical Backfill**
 - Workflow: `.github/workflows/backfill.yml` (manual dispatch).
 - Seeds `issues-map.json` and `lifetime-map.json` by fetching full issue history (`state=all`) for all included repos, then runs aggregate to publish consistent artifacts.
-- Recommended when first enabling a new owner set or after large scope changes; day‑to‑day runs rely on incremental since‑watermarks.
+- This legacy maintenance workflow is outside the recovery path. Use the reviewed Matrix workflow with `full_resync=true` for recovery; do not dispatch legacy writers without reviewing their credentials and compatibility with the complete-shard contract.

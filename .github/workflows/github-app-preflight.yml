@@ -1,0 +1,233 @@
+name: GitHub App Preflight (no repository writes)
+
+# Credential verification for the recovery workflows, which default to preview.
+# Repository operations below are GETs and GraphQL queries only.
+# Token creation and automatic revocation use the official token action.
+on:
+  workflow_dispatch:
+    inputs:
+      issue_number:
+        description: "Existing directory issue for a read-only deletion capability check; blank selects one existing issue"
+        required: false
+        type: string
+        default: ""
+
+permissions: {}
+
+concurrency:
+  group: devpool-app-preflight
+  cancel-in-progress: false
+
+jobs:
+  preview-reader:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: read
+    steps:
+      - name: Verify target issue reads with the aggregate preview credential
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_REPOSITORY: ${{ github.repository }}
+          RUN_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          [[ "$RUN_REPOSITORY" == BogdanMaryniuk/devpool-directory && "$RUN_REF" == refs/heads/development ]] || { echo '::error::Run this preflight on BogdanMaryniuk/devpool-directory at the reviewed development branch.'; exit 1; }
+          issues_json=$(gh api --method GET 'repos/BogdanMaryniuk/devpool-directory/issues?state=all&per_page=1')
+          jq -e 'type == "array"' <<< "$issues_json" >/dev/null || { echo '::error::The aggregate preview credential could not read target repository issues.'; exit 1; }
+          {
+            echo '## Matrix aggregate preview reader'
+            echo '- Target issue reads succeeded with the built-in token using Contents:read and Issues:read.'
+            echo '- This is the same permission profile used by the aggregate preview job.'
+            echo '- No repository writes or App credentials were used in this check.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  matrix-access:
+    needs: preview-reader
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Validate configuration without printing credentials
+        shell: bash
+        env:
+          APP_ID: ${{ secrets.APP_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+          EXPECTED_APP_SLUG: ${{ vars.APP_SLUG }}
+          PROBE_ISSUE_NUMBER: ${{ inputs.issue_number }}
+          RUN_REPOSITORY: ${{ github.repository }}
+          RUN_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          [[ "$RUN_REPOSITORY" == BogdanMaryniuk/devpool-directory && "$RUN_REF" == refs/heads/development ]] || { echo '::error::Run this preflight on BogdanMaryniuk/devpool-directory at the reviewed development branch.'; exit 1; }
+          [[ "$APP_ID" =~ ^[0-9]+$ ]] || { echo '::error::APP_ID must be a numeric repository Actions secret.'; exit 1; }
+          [[ -n "$APP_PRIVATE_KEY" ]] || { echo '::error::APP_PRIVATE_KEY repository Actions secret is missing.'; exit 1; }
+          [[ "$EXPECTED_APP_SLUG" =~ ^[a-z0-9][a-z0-9-]*$ ]] || { echo '::error::Set APP_SLUG to the actual App slug, without [bot].'; exit 1; }
+          if [[ -n "$PROBE_ISSUE_NUMBER" && ! "$PROBE_ISSUE_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+            echo '::error::issue_number must be a positive issue number.'
+            exit 1
+          fi
+
+      - name: Request exactly the Matrix aggregate permission profile
+        id: matrix_token
+        uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # verified v1
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: BogdanMaryniuk
+          repositories: devpool-directory
+          permission-issues: write
+          permission-contents: write
+          # Omit skip-token-revoke: this v1 treats a nonempty "false" as true.
+
+      - name: Check identity, repository scope, Issues and storage through reads
+        id: matrix_checks
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.matrix_token.outputs.token }}
+          EXPECTED_APP_SLUG: ${{ vars.APP_SLUG }}
+          ACTUAL_APP_SLUG: ${{ steps.matrix_token.outputs.app-slug }}
+          TARGET_REPOSITORY: BogdanMaryniuk/devpool-directory
+        run: |
+          set -euo pipefail
+          [[ "$ACTUAL_APP_SLUG" == "$EXPECTED_APP_SLUG" ]] || { echo '::error::Token App identity differs from APP_SLUG.'; exit 1; }
+          scope_json=$(gh api --method GET /installation/repositories)
+          jq -e --arg target "$TARGET_REPOSITORY" '
+            .total_count == 1 and
+            (.repositories | length) == 1 and
+            .repositories[0].full_name == $target
+          ' <<< "$scope_json" >/dev/null || { echo '::error::Installation token is not restricted to the exact target repository.'; exit 1; }
+          repo_json=$(gh api --method GET "repos/$TARGET_REPOSITORY")
+          jq -e --arg target "$TARGET_REPOSITORY" '
+            .full_name == $target and .has_issues == true and .default_branch == "development"
+          ' <<< "$repo_json" >/dev/null || { echo '::error::Check target repository, default branch and Features > Issues.'; exit 1; }
+          gh api --method GET "repos/$TARGET_REPOSITORY/issues?state=all&per_page=1" --jq 'length' >/dev/null
+          storage_sha=$(gh api --method GET "repos/$TARGET_REPOSITORY/git/ref/heads/__STORAGE__" --jq '.object.sha')
+          [[ "$storage_sha" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::Existing __STORAGE__ ref could not be read.'; exit 1; }
+          echo "storage_sha=$storage_sha" >> "$GITHUB_OUTPUT"
+          {
+            echo '## Matrix credential preflight'
+            echo '- Token issuance accepted Issues:write and Contents:write.'
+            echo '- Exact token scope: BogdanMaryniuk/devpool-directory.'
+            echo '- App slug matches APP_SLUG; author validation derives its allowed bot login from this value.'
+            echo '- Issues is enabled; __STORAGE__ can be read.'
+            echo '- No issue, label, file, ref or repository setting was changed.'
+            echo '- This does not prove a write would satisfy every branch rule, or that sync data is complete.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Probe a configured public partner with the same reader token as shards
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # One real source from config/devpool.config.json; not a complete discovery test.
+          source_repository=devpool-directory/devpool-directory-tasks
+          gh api --method GET "repos/$source_repository/issues?state=all&per_page=1" --jq 'length' >/dev/null
+          gh api --method GET "repos/$source_repository/pulls?state=all&per_page=1" --jq 'length' >/dev/null
+          response=$(gh api graphql \
+            -f query='query($owner:String!,$name:String!){repository(owner:$owner,name:$name){issues(first:1,orderBy:{field:UPDATED_AT,direction:DESC},filterBy:{states:[OPEN,CLOSED]}){pageInfo{hasNextPage endCursor} nodes{id number title url body state stateReason createdAt updatedAt labels(first:100){nodes{name}} assignees(first:10){nodes{login}}}} pullRequests(first:1,orderBy:{field:UPDATED_AT,direction:DESC},states:[OPEN,MERGED,CLOSED]){pageInfo{hasNextPage endCursor} nodes{number title url createdAt updatedAt state}}}}' \
+            -f owner=devpool-directory -f name=devpool-directory-tasks)
+          jq -e '((.errors // []) | length) == 0 and (.data.repository.issues.nodes | type == "array") and (.data.repository.pullRequests.nodes | type == "array")' <<< "$response" >/dev/null || { echo '::error::The shard reader could not read the required public issues and pullRequests fields.'; exit 1; }
+          echo '- Sample public partner issues and pull requests were readable through REST and GraphQL using the shard reader credential.' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Check directory references belong to this fork
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.matrix_token.outputs.token }}
+          STORAGE_SNAPSHOT_SHA: ${{ steps.matrix_checks.outputs.storage_sha }}
+        run: |
+          set -euo pipefail
+          prefix=https://github.com/BogdanMaryniuk/devpool-directory/issues/
+          index_json=$(gh api --method GET -H 'Accept: application/vnd.github.raw+json' "repos/BogdanMaryniuk/devpool-directory/contents/index.json?ref=$STORAGE_SNAPSHOT_SHA")
+          mirror_json=$(gh api --method GET -H 'Accept: application/vnd.github.raw+json' "repos/BogdanMaryniuk/devpool-directory/contents/mirror-state.json?ref=$STORAGE_SNAPSHOT_SHA")
+          jq -e 'type == "object"' <<< "$index_json" >/dev/null || { echo '::error::index.json must be an object.'; exit 1; }
+          jq -e 'type == "object"' <<< "$mirror_json" >/dev/null || { echo '::error::mirror-state.json must be an object.'; exit 1; }
+          foreign_index=$(jq --arg prefix "$prefix" '
+            def localref($n;$u):
+              if ($n | type) != "number" or ($u | type) != "string" then false
+              else $n > 0 and ($n | floor) == $n and
+                ($u | ascii_downcase) == (($prefix + ($n | tostring)) | ascii_downcase)
+              end;
+            [.[] | select(localref(.number;.url) | not)] | length
+          ' <<< "$index_json")
+          foreign_mirrors=$(jq --arg prefix "$prefix" '
+            def localref($n;$u):
+              if ($n | type) != "number" or ($u | type) != "string" then false
+              else $n > 0 and ($n | floor) == $n and
+                ($u | ascii_downcase) == (($prefix + ($n | tostring)) | ascii_downcase)
+              end;
+            [.[] | select(.directory_issue_number != null or .directory_issue_url != null) |
+              select(localref(.directory_issue_number;.directory_issue_url) | not)] | length
+          ' <<< "$mirror_json")
+          if [[ "$foreign_index" != 0 || "$foreign_mirrors" != 0 ]]; then
+            echo '::error::Foreign or malformed directory references remain in storage. Review and apply the Directory State Migration plan before live sync; preserve the data branch.'
+            echo "Foreign/invalid index mappings: $foreign_index; mirror references: $foreign_mirrors" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo '- Stored directory references match the fork target. Per-issue existence/body checks are still required.' >> "$GITHUB_STEP_SUMMARY"
+
+  cleanup-capability:
+    needs: matrix-access
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Request the narrower Cleanup permission profile
+        id: cleanup_token
+        uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # verified v1
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: BogdanMaryniuk
+          repositories: devpool-directory
+          permission-issues: write
+
+      - name: Read deletion capability without deleting or closing anything
+        id: capability
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.cleanup_token.outputs.token }}
+          EXPECTED_APP_SLUG: ${{ vars.APP_SLUG }}
+          ACTUAL_APP_SLUG: ${{ steps.cleanup_token.outputs.app-slug }}
+          PROBE_ISSUE_NUMBER: ${{ inputs.issue_number }}
+        run: |
+          set -euo pipefail
+          [[ "$ACTUAL_APP_SLUG" == "$EXPECTED_APP_SLUG" ]] || { echo '::error::Cleanup token identity differs from APP_SLUG.'; exit 1; }
+          echo 'delete_ready=false' >> "$GITHUB_OUTPUT"
+          if [[ -n "$PROBE_ISSUE_NUMBER" ]]; then
+            [[ "$PROBE_ISSUE_NUMBER" =~ ^[1-9][0-9]*$ ]] || exit 1
+            response=$(gh api graphql \
+              -f query='query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){issue(number:$number){number viewerCanDelete viewerCanUpdate}}}' \
+              -f owner=BogdanMaryniuk -f name=devpool-directory -F number="$PROBE_ISSUE_NUMBER")
+            jq -e '((.errors // []) | length) == 0 and .data.repository.issue != null' <<< "$response" >/dev/null
+            issue=$(jq -c '.data.repository.issue' <<< "$response")
+          else
+            response=$(gh api graphql \
+              -f query='query($owner:String!,$name:String!){repository(owner:$owner,name:$name){issues(first:1,states:[OPEN,CLOSED]){nodes{number viewerCanDelete viewerCanUpdate}}}}' \
+              -f owner=BogdanMaryniuk -f name=devpool-directory)
+            jq -e '((.errors // []) | length) == 0 and .data.repository.issues != null' <<< "$response" >/dev/null
+            issue=$(jq -c '.data.repository.issues.nodes[0] // null' <<< "$response")
+          fi
+          if [[ "$issue" == null ]]; then
+            echo '::error::No existing issue was available. Deletion capability is UNVERIFIED; reviewed Cleanup must remain blocked until an actual issue can be checked.'
+            echo '## Cleanup capability: UNVERIFIED (no existing issue)' >> "$GITHUB_STEP_SUMMARY"
+            echo 'No deletion, update, comment, issue creation or repository change was performed.' >> "$GITHUB_STEP_SUMMARY"
+            echo 'The successful matrix-access job is a separate result; the recovery Matrix workflow has deletion disabled.' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          jq '{number,viewerCanDelete,viewerCanUpdate}' <<< "$issue"
+          if ! jq -e '.viewerCanDelete == true' <<< "$issue" >/dev/null; then
+            echo '::error::The actual Cleanup token cannot perform the required operation on this issue. Do not expand privileges blindly or enable close fallback.'
+            exit 1
+          fi
+          echo 'delete_ready=true' >> "$GITHUB_OUTPUT"
+          {
+            echo '## Cleanup capability: true for the sampled issue'
+            echo '- No deletion or update was attempted.'
+            echo '- Cleanup apply requires the exact SHA256 from a reviewed preview and recomputes the current plan before writing.'
+            echo '- The Cleanup CLI rechecks identity and deletion capability on every planned issue with the actual deletion credential.'
+            echo '- This sampled capability result does not approve any deletion plan.'
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -4,40 +4,69 @@ on:
   issues:
     types: [opened, edited, reopened]
 
+# An untrusted issue event never receives App credentials or a write-capable token.
 permissions:
-  issues: write
-  contents: read
+  issues: read
+
+concurrency:
+  group: devpool-author-audit-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+env:
+  WRITE_TARGET_REPO: BogdanMaryniuk/devpool-directory
+  APP_SLUG: ${{ vars.APP_SLUG }}
 
 jobs:
   enforce:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      - name: Create GitHub App token
-        id: app_token
-        uses: actions/create-github-app-token@v1
-        with:
-          app-id: ${{ secrets.APP_ID }}
-          private-key: ${{ secrets.APP_PRIVATE_KEY }}
-          owner: ${{ github.repository_owner }}
-          repositories: ${{ github.event.repository.name }}
-
-      - name: Delete unauthorized issue (non-App author)
+      - name: Validate the configured author and target
+        shell: bash
         env:
-          OWNER: ${{ github.repository_owner }}
-          REPO: ${{ github.event.repository.name }}
-          ISSUE_ID: ${{ github.event.issue.node_id }}
+          RUN_REPOSITORY: ${{ github.repository }}
           ISSUE_NUMBER: ${{ github.event.issue.number }}
-          AUTHOR: ${{ github.event.issue.user.login }}
-          GH_TOKEN: ${{ steps.app_token.outputs.token }}
-          ALLOWED_1: devpool-directory-superintendent
-          ALLOWED_2: devpool-directory-superintendent[bot]
         run: |
           set -euo pipefail
-          echo "author=$AUTHOR"
-          if [ "$AUTHOR" = "$ALLOWED_1" ] || [ "$AUTHOR" = "$ALLOWED_2" ]; then
-            echo "Author is the App; allowed."
-            exit 0
+          [[ "$RUN_REPOSITORY" == "$WRITE_TARGET_REPO" ]] || { echo '::error::Author validation is restricted to BogdanMaryniuk/devpool-directory.'; exit 1; }
+          [[ "$APP_SLUG" =~ ^[a-z0-9][a-z0-9-]*$ ]] || { echo '::error::APP_SLUG is missing or invalid. No author can be approved until the App identity is configured.'; exit 1; }
+          [[ "$ISSUE_NUMBER" =~ ^[1-9][0-9]*$ ]] || { echo '::error::Invalid issue number.'; exit 1; }
+
+      - name: Re-read and audit the current issue author without changing the issue
+        id: audit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          set -euo pipefail
+          issue_json=$(gh api --method GET "repos/$WRITE_TARGET_REPO/issues/$ISSUE_NUMBER")
+          jq -e --argjson number "$ISSUE_NUMBER" '.number == $number and .pull_request == null' <<< "$issue_json" >/dev/null
+          jq --arg target "$WRITE_TARGET_REPO" --arg expected "${APP_SLUG}[bot]" '{
+            target: $target,
+            mode: "author-audit-only",
+            expected_author: $expected,
+            authorized: (.user.type == "Bot" and .user.login == $expected),
+            issue: {number, node_id, url: .html_url, author: .user.login, author_type: .user.type, state},
+            action: "No issue change or deletion is performed by this workflow."
+          }' <<< "$issue_json" > author-audit.json
+          authorized=$(jq -er '.authorized | tostring' author-audit.json)
+          echo "authorized=$authorized" >> "$GITHUB_OUTPUT"
+          echo '## App author validation' >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$authorized" == true ]]; then
+            echo '- The current issue was authored by the configured GitHub App bot.' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo '- An unexpected issue author was detected. Review author-audit.json; the issue has been preserved.' >> "$GITHUB_STEP_SUMMARY"
           fi
-          echo "Unauthorized author; deleting via GraphQL..."
-          gh api graphql -f query='mutation($id:ID!){ deleteIssue(input:{issueId:$id}){ clientMutationId } }' -F id="$ISSUE_ID"
-          echo "Deleted issue #$ISSUE_NUMBER (unauthorized author: $AUTHOR)"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always() && hashFiles('author-audit.json') != ''
+        with:
+          name: author-audit-${{ github.event.issue.number }}-${{ github.run_id }}
+          path: author-audit.json
+          if-no-files-found: error
+      - name: Fail closed when the author is not the configured App
+        if: steps.audit.outputs.authorized != 'true'
+        run: |
+          echo '::error::Unexpected issue author. App-only mirror validation failed; no automatic deletion was attempted.'
+          exit 1

@@ -1,4 +1,3 @@
-import { graphql } from "@octokit/graphql";
 import type { Octokit } from "@octokit/rest";
 import type { PartnerIssue, PartnerPullRequest } from "./artifacts/types";
 
@@ -9,23 +8,27 @@ async function withBackoff<T>(fn: () => Promise<T>, attempt = 0): Promise<T> {
     const status = e?.status ?? e?.response?.status;
     const reset = Number(e?.response?.headers?.["x-ratelimit-reset"]) || 0;
     const retryAfter = Number(e?.response?.headers?.["retry-after"]) || 0;
-    if (status === 403 || status === 429) {
+    const rateLimited = status === 429 || (status === 403 && (reset > 0 && e?.response?.headers?.["x-ratelimit-remaining"] === "0" || retryAfter > 0 || /rate limit/i.test(String(e?.message || ""))));
+    if (rateLimited && attempt < 4) {
       const nowSec = Math.floor(Date.now() / 1000);
       const untilResetMs = reset > nowSec ? (reset - nowSec) * 1000 : 0;
       const base = Math.min(30000, 2000 * Math.pow(2, attempt));
       const wait = Math.max(base, retryAfter * 1000, untilResetMs);
       await sleep(Math.min(wait, 60000));
-      return withBackoff(fn, Math.min(attempt + 1, 5));
+      return withBackoff(fn, attempt + 1);
     }
     throw e;
   } }
 
-function getGql() {
-  const token = process.env.GH_TOKEN || process.env.GITHUB_TOKEN;
-  return token ? graphql.defaults({ headers: { authorization: `token ${token}` } }) : graphql;
+function connectionFromResponse(response: any, field: "issues" | "pullRequests") {
+  const connection = response?.repository?.[field];
+  if (response?.errors?.length || !connection || !Array.isArray(connection.nodes) || typeof connection.pageInfo?.hasNextPage !== "boolean") {
+    throw new Error(`incomplete-graphql-response: ${field}`);
+  }
+  return connection;
 }
 
-export async function fetchIssuesForRepoGQL(_octokit: Octokit, full: string, sinceISO?: string): Promise<PartnerIssue[]> {
+export async function fetchIssuesForRepoGQL(octokit: Octokit, full: string, sinceISO?: string): Promise<PartnerIssue[]> {
   const [owner, repo] = full.split("/");
   const q = /* GraphQL */ `
     query RepoIssues($owner: String!, $name: String!, $since: DateTime, $after: String) {
@@ -51,19 +54,23 @@ export async function fetchIssuesForRepoGQL(_octokit: Octokit, full: string, sin
   `;
 
   const out: PartnerIssue[] = [];
-  const gql = getGql();
   let after: string | undefined;
+  const cursors = new Set<string>();
   const cutoff = sinceISO ? new Date(sinceISO).getTime() : undefined;
+  if (cutoff !== undefined && !Number.isFinite(cutoff)) throw new Error("invalid-sync-watermark");
 
   while (true) {
-    const res: any = await withBackoff(() => gql(q, { owner, name: repo, since: sinceISO, after }));
-    const conn = res?.repository?.issues;
-    const nodes: any[] = conn?.nodes ?? [];
+    const res: any = await withBackoff(() => octokit.graphql(q, { owner, name: repo, since: sinceISO, after }));
+    const conn = connectionFromResponse(res, "issues");
+    const nodes: any[] = conn.nodes;
+    let reachedCutoff = false;
     for (const n of nodes) {
-      if (n.state === "CLOSED" && n.stateReason === "NOT_PLANNED") continue;
+      if (!n || !n.id || !Number.isSafeInteger(n.number) || !n.url || !Array.isArray(n.labels?.nodes) || !Array.isArray(n.assignees?.nodes)) {
+        throw new Error("incomplete-graphql-issue");
+      }
       // Early stop if ordered by updatedAt DESC and this node is older than cutoff
-      if (cutoff && n.updatedAt && new Date(n.updatedAt).getTime() < cutoff) {
-        after = undefined; // to break outer loop as well
+      if (cutoff !== undefined && n.updatedAt && new Date(n.updatedAt).getTime() < cutoff) {
+        reachedCutoff = true;
         break;
       }
       out.push({
@@ -77,17 +84,21 @@ export async function fetchIssuesForRepoGQL(_octokit: Octokit, full: string, sin
         labels: (n.labels?.nodes ?? []).map((l: any) => l?.name).filter(Boolean),
         assignees: (n.assignees?.nodes ?? []).map((a: any) => a?.login).filter(Boolean),
         state: n.state === "OPEN" ? "open" : "closed",
+        state_reason: typeof n.stateReason === "string" ? n.stateReason.toLowerCase() : null,
         created_at: n.createdAt ?? new Date().toISOString(),
         updated_at: n.updatedAt ?? new Date().toISOString(),
       });
     }
-    if (!conn?.pageInfo?.hasNextPage || !conn?.pageInfo?.endCursor || !after) break;
-    after = conn.pageInfo.endCursor;
+    if (reachedCutoff || !conn.pageInfo.hasNextPage) break;
+    const next = conn.pageInfo.endCursor;
+    if (typeof next !== "string" || !next || cursors.has(next)) throw new Error("graphql-pagination-stalled: issues");
+    cursors.add(next);
+    after = next;
   }
   return out;
 }
 
-export async function fetchPRsForRepoGQL(_octokit: Octokit, full: string, sinceISO?: string): Promise<PartnerPullRequest[]> {
+export async function fetchPRsForRepoGQL(octokit: Octokit, full: string, sinceISO?: string): Promise<PartnerPullRequest[]> {
   const [owner, repo] = full.split("/");
   const q = /* GraphQL */ `
     query RepoPRs($owner: String!, $name: String!, $after: String) {
@@ -107,16 +118,19 @@ export async function fetchPRsForRepoGQL(_octokit: Octokit, full: string, sinceI
     }
   `;
   const out: PartnerPullRequest[] = [];
-  const gql = getGql();
   let after: string | undefined;
+  const cursors = new Set<string>();
   const cutoff = sinceISO ? new Date(sinceISO).getTime() : undefined;
+  if (cutoff !== undefined && !Number.isFinite(cutoff)) throw new Error("invalid-sync-watermark");
 
   while (true) {
-    const res: any = await withBackoff(() => gql(q, { owner, name: repo, after }));
-    const conn = res?.repository?.pullRequests;
-    const nodes: any[] = conn?.nodes ?? [];
+    const res: any = await withBackoff(() => octokit.graphql(q, { owner, name: repo, after }));
+    const conn = connectionFromResponse(res, "pullRequests");
+    const nodes: any[] = conn.nodes;
+    let reachedCutoff = false;
     for (const n of nodes) {
-      if (cutoff && n.updatedAt && new Date(n.updatedAt).getTime() < cutoff) { after = undefined; break; }
+      if (!n || !Number.isSafeInteger(n.number) || !n.url) throw new Error("incomplete-graphql-pull-request");
+      if (cutoff !== undefined && n.updatedAt && new Date(n.updatedAt).getTime() < cutoff) { reachedCutoff = true; break; }
       out.push({
         owner,
         repo,
@@ -128,8 +142,11 @@ export async function fetchPRsForRepoGQL(_octokit: Octokit, full: string, sinceI
         updated_at: n.updatedAt ?? new Date().toISOString(),
       });
     }
-    if (!conn?.pageInfo?.hasNextPage || !conn?.pageInfo?.endCursor || !after) break;
-    after = conn.pageInfo.endCursor;
+    if (reachedCutoff || !conn.pageInfo.hasNextPage) break;
+    const next = conn.pageInfo.endCursor;
+    if (typeof next !== "string" || !next || cursors.has(next)) throw new Error("graphql-pagination-stalled: pull requests");
+    cursors.add(next);
+    after = next;
   }
   return out;
 }

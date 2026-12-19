@@ -15,13 +15,14 @@ async function withBackoff<T>(fn: () => Promise<T>, attempt = 0): Promise<T> {
     const status = e?.status ?? e?.response?.status;
     const reset = Number(e?.response?.headers?.["x-ratelimit-reset"]) || 0;
     const retryAfter = Number(e?.response?.headers?.["retry-after"]) || 0;
-    if (status === 403 || status === 429) {
+    const rateLimited = status === 429 || (status === 403 && (reset > 0 && e?.response?.headers?.["x-ratelimit-remaining"] === "0" || retryAfter > 0 || /rate limit/i.test(String(e?.message || ""))));
+    if (rateLimited && attempt < 4) {
       const nowSec = Math.floor(Date.now() / 1000);
       const untilResetMs = reset > nowSec ? (reset - nowSec) * 1000 : 0;
       const base = Math.min(30000, 2000 * Math.pow(2, attempt));
       const wait = Math.max(base, retryAfter * 1000, untilResetMs);
       await sleep(Math.min(wait, 60000));
-      return withBackoff(fn, Math.min(attempt + 1, 5));
+      return withBackoff(fn, attempt + 1);
     }
     throw e;
   }
@@ -36,7 +37,7 @@ export async function fetchIssuesForRepo(octokit: Octokit, full: string, sinceIS
     raw = await withBackoff(() => octokit.paginate((octokit as any).issues.listForRepo, params));
   } catch (e: any) {
     const status = e?.status ?? e?.response?.status;
-    if ((status === 401 || status === 404) && (process.env.GH_TOKEN || process.env.GITHUB_TOKEN)) {
+    if ((status === 401 || status === 404) && (process.env.READ_TOKEN || process.env.GITHUB_TOKEN)) {
       // Fallback to anonymous for public repos if token is bad/mis-scoped
       const anon = new Octokit();
       raw = await withBackoff(() => anon.paginate((anon as any).issues.listForRepo, params));
@@ -49,8 +50,6 @@ export async function fetchIssuesForRepo(octokit: Octokit, full: string, sinceIS
   for (const i of raw as any[]) {
     // Skip PRs
     if (i.pull_request) continue;
-    // Skip not planned closures
-    if (i.state === "closed" && i.state_reason === "not_planned") continue;
 
     issues.push({
       owner,
@@ -63,6 +62,7 @@ export async function fetchIssuesForRepo(octokit: Octokit, full: string, sinceIS
       labels: (i.labels ?? []).map((l: any) => (typeof l === "string" ? l : l.name)).filter(Boolean),
       assignees: (i.assignees ?? []).map((a: any) => a.login).filter(Boolean),
       state: i.state === "open" ? "open" : "closed",
+      state_reason: i.state_reason ?? null,
       created_at: i.created_at ?? new Date().toISOString(),
       updated_at: i.updated_at ?? new Date().toISOString()
     });
@@ -78,7 +78,7 @@ export async function fetchPRsForRepo(octokit: Octokit, full: string): Promise<P
     raw = await withBackoff(() => octokit.paginate((octokit as any).pulls.list, { owner, repo, state: "all", per_page: 100 }));
   } catch (e: any) {
     const status = e?.status ?? e?.response?.status;
-    if ((status === 401 || status === 404) && (process.env.GH_TOKEN || process.env.GITHUB_TOKEN)) {
+    if ((status === 401 || status === 404) && (process.env.READ_TOKEN || process.env.GITHUB_TOKEN)) {
       const anon = new Octokit();
       raw = await withBackoff(() => anon.paginate((anon as any).pulls.list, { owner, repo, state: "all", per_page: 100 }));
     } else {
